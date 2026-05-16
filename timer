@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""
+Beautiful Digital Timer - Ubuntu
+- Spinner input, START/RESET
+- After START: resize hides spinners/buttons, shows only digital clock
+- 3-beep mp3 on finish
+"""
+
+import tkinter as tk
+import math, threading, time, subprocess, os
+
+BG           = "#0a0a0f"
+TEXT_PRIMARY = "#00e5ff"
+TEXT_DIM     = "#1a3a4a"
+TEXT_COLON   = "#005566"
+BTN_PAUSE    = "#7c4dff"
+BTN_RESET    = "#ff2d55"
+BTN_TEXT     = "#ffffff"
+SPIN_BG      = "#0f0f1a"
+SPIN_ARROW   = "#00e5ff"
+SPIN_HOVER   = "#ffffff"
+WARN_COLOR   = "#ff6b35"
+DONE_COLOR   = "#ff2d55"
+STATUS_BG    = "#0d0d18"
+
+BEEP_FILE = os.path.expanduser("~/Downloads/beep.mp3")
+
+
+class TimerApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.97)
+        self.configure(bg=BG)
+
+        self.total_seconds = 0
+        self.remaining     = 0
+        self.running       = False
+        self._after_id     = None
+        self._blink        = False
+        self._done_alert   = False
+        self._compact      = False   # True when running/paused (hides spinners)
+
+        self._h_val = 0
+        self._m_val = 0
+        self._s_val = 0
+        self._h_disp = None
+        self._m_disp = None
+        self._s_disp = None
+
+        self._drag_x = 0
+        self._drag_y = 0
+        self._resize_start = (0, 0, 0, 0)
+
+        self._build()
+        self._center(420, 360)
+        self._animate()
+
+    def _center(self, w, h):
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+
+    # ── Build ──────────────────────────────────────────────────────────────────
+    def _build(self):
+        # Grid layout: row0=titlebar, row1=clock(expands), row2=spinners, row3=buttons
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)   # clock row always expands
+
+        # Title bar
+        bar = tk.Frame(self, bg="#07070f", height=30, cursor="fleur")
+        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid_propagate(False)
+        bar.bind("<ButtonPress-1>", self._drag_start)
+        bar.bind("<B1-Motion>",     self._drag_move)
+
+        self._title_lbl = tk.Label(bar, text="T I M E R", bg="#07070f", fg="#8888cc",
+                 font=("TkDefaultFont", 9, "bold"), padx=12)
+        self._title_lbl.pack(side="left", pady=6)
+        self._title_lbl.bind("<ButtonPress-1>", self._drag_start)
+        self._title_lbl.bind("<B1-Motion>",     self._drag_move)
+
+        x_btn = tk.Label(bar, text=" ✕ ", bg="#07070f", fg="#6666aa",
+                         font=("TkDefaultFont", 10, "bold"), cursor="hand2")
+        x_btn.pack(side="right", padx=6)
+        x_btn.bind("<Button-1>", lambda e: self.destroy())
+        x_btn.bind("<Enter>",    lambda e: x_btn.config(fg=BTN_RESET, bg="#1a0010"))
+        x_btn.bind("<Leave>",    lambda e: x_btn.config(fg="#6666aa",  bg="#07070f"))
+
+        # ── Digital display (row 1 — always expands) ───────────────────────────
+        self.display_frame = tk.Frame(self, bg=BG)
+        self.display_frame.grid(row=1, column=0, sticky="nsew")
+
+        self.time_canvas = tk.Canvas(self.display_frame, bg=BG, highlightthickness=0)
+        self.time_canvas.pack(fill="both", expand=True, padx=12, pady=8)
+        self.time_canvas.bind("<Configure>", lambda e: self._draw_time())
+
+        # ── Spinner section (row 2 — hidden in compact mode) ──────────────────
+        self.spinner_section = tk.Frame(self, bg=BG)
+        self.spinner_section.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 4))
+
+        spin_frame = tk.Frame(self.spinner_section, bg=BG)
+        spin_frame.pack()
+
+        def add_spinner(col, label, attr, max_val):
+            cell = tk.Frame(spin_frame, bg=BG)
+            cell.grid(row=0, column=col, padx=3)
+
+            tk.Label(cell, text=label, bg=BG, fg="#252540",
+                     font=("TkDefaultFont", 7, "bold")).pack(pady=(0,1))
+
+            up_cv = tk.Canvas(cell, width=52, height=24, bg=SPIN_BG,
+                              highlightthickness=0, cursor="hand2")
+            up_cv.pack(pady=(0,1))
+            self._draw_arrow(up_cv, 52, 24, "up", SPIN_ARROW)
+
+            disp = tk.Label(cell, text=f"{getattr(self, attr):02d}",
+                            bg=SPIN_BG, fg="#00e5ff",
+                            font=("TkFixedFont", 18, "bold"),
+                            width=3, pady=5,
+                            highlightthickness=1,
+                            highlightbackground="#0a1a2a")
+            disp.pack(pady=1)
+
+            dn_cv = tk.Canvas(cell, width=52, height=24, bg=SPIN_BG,
+                              highlightthickness=0, cursor="hand2")
+            dn_cv.pack(pady=(1,0))
+            self._draw_arrow(dn_cv, 52, 24, "down", SPIN_ARROW)
+
+            if attr == "_h_val": self._h_disp = disp
+            elif attr == "_m_val": self._m_disp = disp
+            elif attr == "_s_val": self._s_disp = disp
+
+            def refresh():
+                disp.config(text=f"{getattr(self, attr):02d}")
+
+            def inc(*_):
+                setattr(self, attr, (getattr(self, attr) + 1) % (max_val + 1))
+                refresh()
+
+            def dec(*_):
+                setattr(self, attr, (getattr(self, attr) - 1) % (max_val + 1))
+                refresh()
+
+            def scroll(e):
+                (inc if (e.delta > 0 or e.num == 4) else dec)()
+
+            def up_h(e):
+                up_cv.delete("all"); self._draw_arrow(up_cv, 52, 24, "up", SPIN_HOVER)
+            def up_l(e):
+                up_cv.delete("all"); self._draw_arrow(up_cv, 52, 24, "up", SPIN_ARROW)
+            def dn_h(e):
+                dn_cv.delete("all"); self._draw_arrow(dn_cv, 52, 24, "down", SPIN_HOVER)
+            def dn_l(e):
+                dn_cv.delete("all"); self._draw_arrow(dn_cv, 52, 24, "down", SPIN_ARROW)
+
+            up_cv.bind("<Button-1>", inc)
+            dn_cv.bind("<Button-1>", dec)
+            up_cv.bind("<Enter>", up_h); up_cv.bind("<Leave>", up_l)
+            up_cv.bind("<Enter>", dn_h); dn_cv.bind("<Leave>", dn_l)
+            for w in (up_cv, dn_cv, disp, cell):
+                w.bind("<Button-4>", scroll)
+                w.bind("<Button-5>", scroll)
+                w.bind("<MouseWheel>", scroll)
+
+        add_spinner(0, "H H", "_h_val", 23)
+        tk.Label(spin_frame, text=":", bg=BG, fg="#0a1a2a",
+                 font=("TkFixedFont", 20, "bold")).grid(row=0, column=1, pady=(22,0))
+        add_spinner(2, "M M", "_m_val", 59)
+        tk.Label(spin_frame, text=":", bg=BG, fg="#0a1a2a",
+                 font=("TkFixedFont", 20, "bold")).grid(row=0, column=3, pady=(22,0))
+        add_spinner(4, "S S", "_s_val", 59)
+
+        # ── Buttons (row 3 — always visible, never displaced) ─────────────────
+        self.btn_frame = tk.Frame(self, bg=BG)
+        self.btn_frame.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 10))
+
+        self._btn_pause = self._mkbtn(self.btn_frame, "START", BTN_PAUSE, self._on_pause)
+        self._btn_reset = self._mkbtn(self.btn_frame, "RESET", BTN_RESET, self._on_reset)
+        self._btn_pause.pack(side="left", expand=True, fill="x", padx=(0, 3))
+        self._btn_reset.pack(side="left", expand=True, fill="x", padx=(3, 0))
+
+        # Resize grip
+        grip = tk.Label(self, text="◢", bg=BG, fg="#0f0f20",
+                        font=("TkDefaultFont", 10), cursor="bottom_right_corner")
+        grip.place(relx=1.0, rely=1.0, anchor="se", x=-2, y=-2)
+        grip.bind("<ButtonPress-1>", self._resize_start_ev)
+        grip.bind("<B1-Motion>",     self._resize_move)
+
+    def _draw_arrow(self, cv, w, h, direction, color):
+        r = 5
+        for x0, y0, s, e in [(0,0,90,180),(w-r*2,0,0,90),(0,h-r*2,180,270),(w-r*2,h-r*2,270,360)]:
+            cv.create_arc(x0, y0, x0+r*2, y0+r*2, start=s, extent=90,
+                          fill=SPIN_BG, outline=color, width=1)
+        cv.create_rectangle(r, 0, w-r, h, fill=SPIN_BG, outline="")
+        cv.create_rectangle(0, r, w, h-r, fill=SPIN_BG, outline="")
+        cv.create_line(r, 0, w-r, 0, fill=color, width=1)
+        cv.create_line(r, h, w-r, h, fill=color, width=1)
+        cv.create_line(0, r, 0, h-r, fill=color, width=1)
+        cv.create_line(w, r, w, h-r, fill=color, width=1)
+        cx2, cy2 = w//2, h//2
+        pts = [cx2, cy2-5, cx2-7, cy2+4, cx2+7, cy2+4] if direction == "up" \
+              else [cx2, cy2+5, cx2-7, cy2-4, cx2+7, cy2-4]
+        cv.create_polygon(pts, fill=color, outline="")
+
+    def _mkbtn(self, parent, text, color, cmd):
+        b = tk.Label(parent, text=text, bg=color, fg=BTN_TEXT,
+                     font=("TkDefaultFont", 10, "bold"),
+                     cursor="hand2", padx=8, pady=8, relief="flat")
+        lighter = "#{:02x}{:02x}{:02x}".format(
+            min(255, int(color[1:3],16)+35),
+            min(255, int(color[3:5],16)+35),
+            min(255, int(color[5:7],16)+35))
+        b.bind("<Button-1>", lambda e: cmd())
+        b.bind("<Enter>",    lambda e: b.config(bg=lighter))
+        b.bind("<Leave>",    lambda e: b.config(bg=color))
+        return b
+
+    # ── Drag / Resize ──────────────────────────────────────────────────────────
+    def _drag_start(self, e):
+        self._drag_x = e.x_root - self.winfo_x()
+        self._drag_y = e.y_root - self.winfo_y()
+
+    def _drag_move(self, e):
+        self.geometry(f"+{e.x_root-self._drag_x}+{e.y_root-self._drag_y}")
+
+    def _resize_start_ev(self, e):
+        self._resize_start = (e.x_root, e.y_root,
+                              self.winfo_width(), self.winfo_height())
+
+    def _resize_move(self, e):
+        ox, oy, ow, oh = self._resize_start
+        nw = max(1, ow + e.x_root - ox)
+        nh = max(1, oh + e.y_root - oy)
+        self.geometry(f"{nw}x{nh}")
+
+    # ── Compact mode (running/paused — hide spinners & reset, show only time+pause) ──
+    # ── Compact mode (running — hide spinners & reset, clock fills window) ────
+    def _set_compact(self, on):
+        self._compact = on
+        if on:
+            self.spinner_section.grid_remove()   # hides row 2, clock row expands
+            self._btn_reset.pack_forget()
+            self._btn_pause.pack(side="left", expand=True, fill="x")
+        else:
+            self.spinner_section.grid()          # restores row 2 with original options
+            self._btn_pause.pack(side="left", expand=True, fill="x", padx=(0, 3))
+            self._btn_reset.pack(side="left", expand=True, fill="x", padx=(3, 0))
+
+    # ── Digital clock drawing ──────────────────────────────────────────────────
+    def _draw_time(self):
+        c  = self.time_canvas
+        cw = c.winfo_width()  or 400
+        ch = c.winfo_height() or 160
+        c.delete("all")
+
+        # Background
+        c.create_rectangle(0, 0, cw, ch, fill=BG, outline="")
+
+        h, rem = divmod(self.remaining, 3600)
+        m, s   = divmod(rem, 60)
+        parts  = [f"{h:02d}", f"{m:02d}", f"{s:02d}"]
+
+        # Choose color
+        if self._done_alert:
+            col = DONE_COLOR if self._blink else "#3a0010"
+        elif self.total_seconds > 0 and self.remaining / max(self.total_seconds,1) < 0.25:
+            col = WARN_COLOR
+        else:
+            col = TEXT_PRIMARY
+
+        # Fit font size to canvas
+        fs = max(16, min(int(ch * 0.52), int(cw * 0.14)))
+
+        # Segment-style shadow (ghost digits)
+        ghost = self._dim_color(col, 0.08)
+        cx_total = cw // 2
+        cy_mid   = ch // 2
+
+        # Draw HH:MM:SS centered
+        # measure approximate width: each digit ~0.6*fs wide, colon ~0.3*fs
+        char_w  = fs * 0.62
+        colon_w = fs * 0.32
+        total_w = 3 * (2 * char_w) + 2 * colon_w + 4 * (fs * 0.1)
+        x_start = cx_total - total_w / 2
+
+        x = x_start
+        for i, part in enumerate(parts):
+            # ghost "88" underneath
+            c.create_text(x + char_w, cy_mid, text="88",
+                          fill=ghost, font=("TkFixedFont", fs, "bold"), anchor="center")
+            # actual digits
+            tcol = col if not (self._done_alert and self._blink and i == 2) else \
+                   (DONE_COLOR if self._blink else "#3a0010")
+            c.create_text(x + char_w, cy_mid, text=part,
+                          fill=col, font=("TkFixedFont", fs, "bold"), anchor="center")
+            x += char_w * 2 + fs * 0.08
+
+            if i < 2:
+                # Blinking colon when running
+                colon_vis = True
+                if self.running:
+                    colon_vis = (int(time.time() * 2) % 2 == 0)
+                colon_col = col if colon_vis else self._dim_color(col, 0.15)
+                c.create_text(x + colon_w/2, cy_mid - fs*0.05, text=":",
+                              fill=colon_col, font=("TkFixedFont", fs, "bold"), anchor="center")
+                x += colon_w + fs * 0.08
+
+
+
+
+
+    @staticmethod
+    def _dim_color(hex_col, factor):
+        r = int(int(hex_col[1:3],16) * factor)
+        g = int(int(hex_col[3:5],16) * factor)
+        b = int(int(hex_col[5:7],16) * factor)
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _animate(self):
+        self._draw_time()
+        self.after(100, self._animate)
+
+    # ── Timer tick ─────────────────────────────────────────────────────────────
+    def _tick(self):
+        if not self.running:
+            return
+        if self.remaining > 0:
+            self.remaining -= 1
+            self._after_id = self.after(1000, self._tick)
+        else:
+            self.running     = False
+            self._done_alert = True
+            self._btn_pause.config(text="START")
+            threading.Thread(target=self._beep, daemon=True).start()
+            self._blink_loop(10)
+
+    def _beep(self):
+        for cmd in (
+            ["mpg123", "-q", BEEP_FILE],
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", BEEP_FILE],
+            ["paplay", BEEP_FILE],
+            ["aplay",  BEEP_FILE],
+        ):
+            try:
+                r = subprocess.run(cmd, check=False,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                if r.returncode == 0:
+                    return
+            except FileNotFoundError:
+                continue
+        print("\a", end="", flush=True)
+
+    def _blink_loop(self, n):
+        if n <= 0:
+            self._blink = False
+            return
+        self._blink = not self._blink
+        self.after(400, lambda: self._blink_loop(n-1))
+
+    # ── Controls ───────────────────────────────────────────────────────────────
+    def _on_pause(self):
+        if self._done_alert:
+            self._hard_reset()
+            return
+
+        total = self._h_val*3600 + self._m_val*60 + self._s_val
+
+        if not self.running:
+            if self.total_seconds == 0 or self.remaining == self.total_seconds:
+                if total <= 0:
+                    return
+                self.total_seconds = total
+                self.remaining     = total
+            self.running = True
+            self._btn_pause.config(text="PAUSE")
+            # Switch to compact mode — only show time + slim buttons
+            self._set_compact(True)
+            self._tick()
+        else:
+            self.running = False
+            self._cancel()
+            self._btn_pause.config(text="RESUME")
+
+    def _on_reset(self):
+        self._cancel()
+        self.running       = False
+        self._done_alert   = False
+        self._blink        = False
+        self.total_seconds = 0
+        self.remaining     = 0
+        self._h_val = 0; self._m_val = 0; self._s_val = 0
+        if self._h_disp: self._h_disp.config(text="00")
+        if self._m_disp: self._m_disp.config(text="00")
+        if self._s_disp: self._s_disp.config(text="00")
+        self._btn_pause.config(text="START", bg=BTN_PAUSE)
+        # Restore full layout then re-center
+        self._set_compact(False)
+        self.update_idletasks()
+        self._center(420, 360)
+
+    def _hard_reset(self):
+        self._cancel()
+        self.running     = False
+        self._done_alert = False
+        self._blink      = False
+        self.remaining   = self.total_seconds
+        self._btn_pause.config(text="START", bg=BTN_PAUSE)
+
+    def _cancel(self):
+        if self._after_id:
+            self.after_cancel(self._after_id)
+            self._after_id = None
+
+# Import for colon blink
+import time as time_module
+RING_FG = "#00e5ff"
+
+if __name__ == "__main__":
+    TimerApp().mainloop()
