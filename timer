@@ -332,7 +332,7 @@ class TimerApp(tk.Tk):
         else:
             self.running     = False
             self._done_alert = True
-            self._btn_pause.config(text="START")
+            self._btn_pause.config(text="← BACK")
             threading.Thread(target=self._beep, daemon=True).start()
             self._blink_loop(10)
 
@@ -363,7 +363,7 @@ class TimerApp(tk.Tk):
     # ── Controls ───────────────────────────────────────────────────────────────
     def _on_pause(self):
         if self._done_alert:
-            self._hard_reset()
+            self._on_reset()   # ← BACK → return to main menu
             return
 
         total = self._h_val*3600 + self._m_val*60 + self._s_val
